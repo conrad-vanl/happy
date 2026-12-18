@@ -1311,7 +1311,7 @@ extension ChannelViewController: AgentChatTranscriptHost {
     func transcriptOpened(_ url: String) {
         if openHappyLink(url, references: references, rows: rows, session: session) { return }
         guard let url = URL(string: url), url.scheme == "https" || url.scheme == "http" else { return }
-        UIApplication.shared.open(url)
+        SystemUniversalLink.openExternally(url)
     }
 
     /// A message lifts, the agent chat's way, with Copy and Select and the

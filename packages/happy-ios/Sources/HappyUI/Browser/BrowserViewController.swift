@@ -521,7 +521,7 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         var actions: [UIMenuElement] = [UIAction(title: Strings.Browser.shareLink, image: .icon(.ionicons("share-outline"), size: 20)) { [weak self] _ in self?.presentShare() }]
         let url = shareURL
         actions.append(UIAction(title: Strings.Browser.copyLink, image: .icon(.ionicons("copy-outline"), size: 20)) { _ in UIPasteboard.general.url = url })
-        actions.append(UIAction(title: Strings.Browser.openInSafari, image: .icon(.ionicons("globe-outline"), size: 20)) { _ in UIApplication.shared.open(url) })
+        actions.append(UIAction(title: Strings.Browser.openInSafari, image: .icon(.ionicons("globe-outline"), size: 20)) { _ in SystemUniversalLink.openExternally(url) })
         if !files.isEmpty { actions.append(UIMenu(options: .displayInline, children: files)) }
         return actions
     }
@@ -628,7 +628,22 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
+        if let url = action.request.url, action.targetFrame?.isMainFrame == true,
+           action.navigationType == .linkActivated, canHandOff(url) {
+            SystemUniversalLink.open(url) { [weak self, weak webView] opened in
+                guard !opened, let self, let webView else { return decisionHandler(.cancel) }
+                decisionHandler(self.policy(for: action, in: webView))
+            }
+            return
+        }
         decisionHandler(policy(for: action, in: webView))
+    }
+
+    /// Same-origin navigation in a scoped page stays inside its bridge.
+    /// A new window follows the same rule. Happy links are handled in-app.
+    private func canHandOff(_ url: URL) -> Bool {
+        guard UniversalLink.canOpen(url) else { return false }
+        return page.map { BrowserPolicy.Authority(url: url) != BrowserPolicy.Authority(url: $0.url) } ?? true
     }
 
     private func policy(for action: WKNavigationAction, in webView: WKWebView) -> WKNavigationActionPolicy {
@@ -659,7 +674,7 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         if mainFrame, let page,
            BrowserPolicy.Authority(url: BrowserPolicy.Loopback.alias(url) ?? url) != BrowserPolicy.Authority(url: page.url),
            artifactID != nil || page.isSpace, action.navigationType == .linkActivated {
-            openBrowser(url, session: session, agentID: agentID)
+            openBrowser(url, session: session, agentID: agentID, tryUniversalLink: false)
             return .cancel
         }
         // WebKit would go to the phone's own loopback: the computer's
@@ -684,15 +699,18 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
     }
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if action.targetFrame == nil, let url = action.request.url { openBrowser(url, session: session, agentID: agentID, proxied: true) }
+        if action.targetFrame == nil, let url = action.request.url {
+            openBrowser(url, session: session, agentID: agentID, proxied: true,
+                        tryUniversalLink: action.navigationType == .linkActivated && canHandOff(url))
+        }
         return nil
     }
 }
 
 extension UIViewController {
-    /// `proxied`: a window a page in the in-app browser opened, which stays
-    /// on that page's network wherever it goes.
-    func openBrowser(_ url: URL, session: Session? = nil, agentID: String? = nil, proxied: Bool = false) {
+    /// `proxied`: a window a page in the in-app browser opened, whose web
+    /// fallback stays on that page's network.
+    func openBrowser(_ url: URL, session: Session? = nil, agentID: String? = nil, proxied: Bool = false, tryUniversalLink: Bool = true) {
         // A Happy Cloud invite opens on its invite, in the app, before any
         // browser is made for it: its token is in no web view, no history
         // and no other app.
@@ -701,6 +719,12 @@ extension UIViewController {
         // the app and never in a browser.
         if HappyShareLink.parse(url.absoluteString) != nil || CloudWebLink.parse(url.absoluteString) != nil {
             return openHappyLink(url.absoluteString)
+        }
+        if tryUniversalLink {
+            SystemUniversalLink.open(url) { [weak self] opened in
+                if !opened { self?.openBrowser(url, session: session, agentID: agentID, proxied: proxied, tryUniversalLink: false) }
+            }
+            return
         }
         // A web page opens in Safari over the app, on the phone's network,
         // so it needs no computer to be connected; only a loopback address
